@@ -1,0 +1,1315 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly EXIT_USAGE=2
+readonly EXIT_CONFIG_MISSING=3
+readonly EXIT_CONFIG_PARSE=4
+readonly EXIT_UNKNOWN_SERVICE=5
+readonly EXIT_NOT_RUNNING=6
+readonly EXIT_START_TIMEOUT=7
+readonly EXIT_PORT_BUSY=8
+readonly EXIT_LOCK_TIMEOUT=9
+
+readonly DEFAULT_HOST="127.0.0.1"
+readonly DEFAULT_TIMEOUT_SEC=20
+readonly DEFAULT_PORT_SCAN_LIMIT=200
+readonly STOP_GRACE_SEC=10
+readonly LOCK_TIMEOUT_SEC=10
+
+PROJECT_ROOT=""
+CONFIG_FILE=""
+
+declare -a SERVICES=()
+declare -a CFG_CMDS=()
+declare -a CFG_PORTS=()
+declare -a CFG_HOSTS=()
+declare -a CFG_CWDS=()
+declare -a CFG_HEALTH_PATHS=()
+declare -a CFG_TIMEOUTS=()
+
+declare -a HELD_LOCKS=()
+
+ST_SERVICE=""
+ST_STATUS=""
+ST_PID=""
+ST_HOST=""
+ST_PORT=""
+ST_URL=""
+ST_STARTED_AT=""
+ST_LOG_PATH=""
+ST_HEALTHY="null"
+
+TARGET_SERVICE=""
+TARGET_ALL="false"
+OVERRIDE_HOST=""
+OVERRIDE_PORT=""
+OUTPUT_JSON="false"
+FOLLOW_LOGS="false"
+
+err() {
+  printf 'devserver: %s\n' "$*" >&2
+}
+
+die() {
+  local code="$1"
+  shift
+  err "$*"
+  exit "$code"
+}
+
+cleanup_locks() {
+  local lock
+  for lock in "${HELD_LOCKS[@]:-}"; do
+    rmdir "$lock" >/dev/null 2>&1 || true
+  done
+}
+trap cleanup_locks EXIT
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+strip_outer_quotes() {
+  local v="$1"
+  if [[ ${#v} -ge 2 ]]; then
+    if [[ "$v" == \"*\" && "$v" == *\" ]]; then
+      printf '%s' "${v:1:${#v}-2}"
+      return
+    fi
+    if [[ "$v" == \'*\' ]]; then
+      printf '%s' "${v:1:${#v}-2}"
+      return
+    fi
+  fi
+  printf '%s' "$v"
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+json_string() {
+  printf '"%s"' "$(json_escape "$1")"
+}
+
+json_string_or_null() {
+  local v="${1:-}"
+  if [[ -z "$v" ]]; then
+    printf 'null'
+  else
+    json_string "$v"
+  fi
+}
+
+print_usage() {
+  cat <<'USAGE'
+Usage:
+  devserver init <web|vite>
+  devserver list [--json]
+  devserver start <service> [--host HOST] [--port PORT]
+  devserver start --all [--host HOST]
+  devserver stop <service>
+  devserver stop --all
+  devserver restart <service> [--host HOST] [--port PORT]
+  devserver restart --all [--host HOST]
+  devserver status [<service>] [--json]
+  devserver status --all [--json]
+  devserver url <service> [--json]
+  devserver logs <service> [--follow]
+USAGE
+}
+
+project_root_for_init() {
+  local root=""
+  if command -v git >/dev/null 2>&1; then
+    root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  fi
+  if [[ -n "$root" ]]; then
+    printf '%s\n' "$root"
+  else
+    printf '%s\n' "$PWD"
+  fi
+}
+
+project_root_from_pwd() {
+  local dir="$PWD"
+  while true; do
+    if [[ -f "$dir/.devserverrc" ]]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    if [[ "$dir" == "/" ]]; then
+      return 1
+    fi
+    dir="$(dirname "$dir")"
+  done
+}
+
+set_project_context() {
+  if ! PROJECT_ROOT="$(project_root_from_pwd)"; then
+    die "$EXIT_CONFIG_MISSING" "'.devserverrc' not found from current directory up to filesystem root"
+  fi
+  CONFIG_FILE="$PROJECT_ROOT/.devserverrc"
+}
+
+gitignore_has_devserver_rule() {
+  local gitignore_file="$1"
+  [[ -f "$gitignore_file" ]] || return 1
+  grep -Eq '^[[:space:]]*/?\.devserver/[[:space:]]*$' "$gitignore_file"
+}
+
+gitignore_has_devserverrc_rule() {
+  local gitignore_file="$1"
+  [[ -f "$gitignore_file" ]] || return 1
+  grep -Eq '^[[:space:]]*/?\.devserverrc[[:space:]]*$' "$gitignore_file"
+}
+
+ensure_gitignore_devserver_rules() {
+  local root="$1"
+  local gitignore_file="$root/.gitignore"
+  local add_devserver="false"
+  local add_devserverrc="false"
+
+  if ! gitignore_has_devserver_rule "$gitignore_file"; then
+    add_devserver="true"
+  fi
+  if ! gitignore_has_devserverrc_rule "$gitignore_file"; then
+    add_devserverrc="true"
+  fi
+
+  if [[ "$add_devserver" != "true" && "$add_devserverrc" != "true" ]]; then
+    return 0
+  fi
+
+  if [[ -f "$gitignore_file" && -s "$gitignore_file" ]]; then
+    printf '\n' >> "$gitignore_file"
+  fi
+
+  if [[ "$add_devserver" == "true" ]]; then
+    printf '.devserver/\n' >> "$gitignore_file"
+  fi
+  if [[ "$add_devserverrc" == "true" ]]; then
+    printf '.devserverrc\n' >> "$gitignore_file"
+  fi
+}
+
+rc_has_service_section() {
+  local rc_file="$1"
+  local service="$2"
+  [[ -f "$rc_file" ]] || return 1
+  grep -Eq "^[[:space:]]*\\[(services\\.)?${service}\\][[:space:]]*$" "$rc_file"
+}
+
+render_init_template() {
+  local template="$1"
+  case "$template" in
+    web|vite)
+      cat <<'EOF'
+[web]
+cmd=npm run dev -- --host "$DEVSERVER_HOST" --port "$DEVSERVER_PORT"
+cwd=.
+host=127.0.0.1
+port=5173
+health_path=/
+ready_timeout_sec=30
+EOF
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+init_template() {
+  local template="${1:-}"
+  if [[ -z "$template" ]]; then
+    die "$EXIT_USAGE" "init requires template: web or vite"
+  fi
+  if [[ "$template" != "web" && "$template" != "vite" ]]; then
+    die "$EXIT_USAGE" "unknown init template '$template' (supported: web, vite)"
+  fi
+
+  local service_name="web"
+  local root rc_file created_rc="false" added_section="false"
+  local added_gitignore_devserver="false" added_gitignore_devserverrc="false"
+  root="$(project_root_for_init)"
+  rc_file="$root/.devserverrc"
+
+  if [[ ! -f "$rc_file" ]]; then
+    : > "$rc_file"
+    created_rc="true"
+  fi
+
+  if ! rc_has_service_section "$rc_file" "$service_name"; then
+    if [[ -s "$rc_file" ]]; then
+      printf '\n' >> "$rc_file"
+    fi
+    render_init_template "$template" >> "$rc_file"
+    added_section="true"
+  fi
+
+  if ! gitignore_has_devserver_rule "$root/.gitignore"; then
+    added_gitignore_devserver="true"
+  fi
+  if ! gitignore_has_devserverrc_rule "$root/.gitignore"; then
+    added_gitignore_devserverrc="true"
+  fi
+  if [[ "$added_gitignore_devserver" == "true" || "$added_gitignore_devserverrc" == "true" ]]; then
+    ensure_gitignore_devserver_rules "$root"
+  fi
+
+  printf 'root=%s\n' "$root"
+  printf '.devserverrc=%s\n' "$rc_file"
+  if [[ "$created_rc" == "true" ]]; then
+    printf 'created=.devserverrc\n'
+  fi
+  if [[ "$added_section" == "true" ]]; then
+    printf 'added_section=[%s]\n' "$service_name"
+  else
+    printf 'section_exists=[%s]\n' "$service_name"
+  fi
+  if [[ "$added_gitignore_devserver" == "true" ]]; then
+    printf 'added_gitignore=.devserver/\n'
+  else
+    printf 'gitignore_has=.devserver/\n'
+  fi
+  if [[ "$added_gitignore_devserverrc" == "true" ]]; then
+    printf 'added_gitignore=.devserverrc\n'
+  else
+    printf 'gitignore_has=.devserverrc\n'
+  fi
+}
+
+validate_service_name() {
+  local service="$1"
+  [[ "$service" =~ ^[a-zA-Z0-9_-]+$ ]]
+}
+
+normalize_section_name() {
+  local raw="$1"
+  if [[ "$raw" == services.* ]]; then
+    printf '%s' "${raw#services.}"
+  else
+    printf '%s' "$raw"
+  fi
+}
+
+service_index() {
+  local needle="$1"
+  local i
+  for ((i=0; i<${#SERVICES[@]}; i++)); do
+    if [[ "${SERVICES[$i]}" == "$needle" ]]; then
+      printf '%s\n' "$i"
+      return 0
+    fi
+  done
+  return 1
+}
+
+service_exists() {
+  service_index "$1" >/dev/null
+}
+
+assert_service_exists() {
+  local service="$1"
+  if ! service_exists "$service"; then
+    die "$EXIT_UNKNOWN_SERVICE" "unknown service '$service'"
+  fi
+}
+
+service_get() {
+  local service="$1"
+  local field="$2"
+  local idx
+  idx="$(service_index "$service")" || return 1
+
+  case "$field" in
+    cmd) printf '%s' "${CFG_CMDS[$idx]:-}" ;;
+    port) printf '%s' "${CFG_PORTS[$idx]:-}" ;;
+    host) printf '%s' "${CFG_HOSTS[$idx]:-}" ;;
+    cwd) printf '%s' "${CFG_CWDS[$idx]:-}" ;;
+    health_path) printf '%s' "${CFG_HEALTH_PATHS[$idx]:-}" ;;
+    ready_timeout_sec) printf '%s' "${CFG_TIMEOUTS[$idx]:-}" ;;
+    *) return 1 ;;
+  esac
+}
+
+service_default_host() {
+  local service="$1"
+  local host
+  host="$(service_get "$service" host || true)"
+  if [[ -z "$host" ]]; then
+    host="$DEFAULT_HOST"
+  fi
+  printf '%s' "$host"
+}
+
+service_default_port() {
+  local service="$1"
+  printf '%s' "$(service_get "$service" port)"
+}
+
+service_default_timeout() {
+  local service="$1"
+  local t
+  t="$(service_get "$service" ready_timeout_sec || true)"
+  if [[ -z "$t" ]]; then
+    t="$DEFAULT_TIMEOUT_SEC"
+  fi
+  printf '%s' "$t"
+}
+
+service_health_path() {
+  local service="$1"
+  printf '%s' "$(service_get "$service" health_path || true)"
+}
+
+service_cmd() {
+  local service="$1"
+  printf '%s' "$(service_get "$service" cmd)"
+}
+
+service_workdir() {
+  local service="$1"
+  local cwd
+  cwd="$(service_get "$service" cwd || true)"
+  if [[ -z "$cwd" ]]; then
+    printf '%s\n' "$PROJECT_ROOT"
+    return
+  fi
+
+  if [[ "$cwd" == /* ]]; then
+    printf '%s\n' "$cwd"
+  else
+    printf '%s/%s\n' "$PROJECT_ROOT" "$cwd"
+  fi
+}
+
+load_config() {
+  local line_num=0
+  local current_service=""
+  local current_index="-1"
+
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    line_num=$((line_num + 1))
+
+    local line
+    line="$(trim "${raw_line%$'\r'}")"
+
+    [[ -z "$line" ]] && continue
+    [[ "${line:0:1}" == "#" ]] && continue
+    [[ "${line:0:1}" == ";" ]] && continue
+
+    if [[ "$line" =~ ^\[(.+)\]$ ]]; then
+      local section
+      section="$(normalize_section_name "${BASH_REMATCH[1]}")"
+      if ! validate_service_name "$section"; then
+        die "$EXIT_CONFIG_PARSE" "invalid section name '$section' at $CONFIG_FILE:$line_num"
+      fi
+      if service_exists "$section"; then
+        die "$EXIT_CONFIG_PARSE" "duplicate service section '$section' at $CONFIG_FILE:$line_num"
+      fi
+
+      SERVICES+=("$section")
+      current_index=$(( ${#SERVICES[@]} - 1 ))
+      current_service="$section"
+      continue
+    fi
+
+    if [[ "$line" != *=* ]]; then
+      die "$EXIT_CONFIG_PARSE" "expected 'key=value' at $CONFIG_FILE:$line_num"
+    fi
+
+    if [[ "$current_index" -lt 0 ]]; then
+      die "$EXIT_CONFIG_PARSE" "key outside section at $CONFIG_FILE:$line_num"
+    fi
+
+    local key value
+    key="$(trim "${line%%=*}")"
+    value="$(trim "${line#*=}")"
+    key="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')"
+    value="$(strip_outer_quotes "$value")"
+
+    case "$key" in
+      cmd)
+        CFG_CMDS[$current_index]="$value"
+        ;;
+      port)
+        CFG_PORTS[$current_index]="$value"
+        ;;
+      host)
+        CFG_HOSTS[$current_index]="$value"
+        ;;
+      cwd)
+        CFG_CWDS[$current_index]="$value"
+        ;;
+      health_path)
+        CFG_HEALTH_PATHS[$current_index]="$value"
+        ;;
+      ready_timeout_sec)
+        CFG_TIMEOUTS[$current_index]="$value"
+        ;;
+      *)
+        die "$EXIT_CONFIG_PARSE" "unknown key '$key' in section '$current_service' at $CONFIG_FILE:$line_num"
+        ;;
+    esac
+  done < "$CONFIG_FILE"
+
+  if [[ ${#SERVICES[@]} -eq 0 ]]; then
+    die "$EXIT_CONFIG_PARSE" "no service sections found in $CONFIG_FILE"
+  fi
+
+  local i service port timeout
+  for ((i=0; i<${#SERVICES[@]}; i++)); do
+    service="${SERVICES[$i]}"
+    if [[ -z "${CFG_CMDS[$i]:-}" ]]; then
+      die "$EXIT_CONFIG_PARSE" "missing required key 'cmd' in section '$service'"
+    fi
+    port="${CFG_PORTS[$i]:-}"
+    if [[ -z "$port" ]]; then
+      die "$EXIT_CONFIG_PARSE" "missing required key 'port' in section '$service'"
+    fi
+    if ! [[ "$port" =~ ^[0-9]+$ ]]; then
+      die "$EXIT_CONFIG_PARSE" "invalid numeric 'port' in section '$service'"
+    fi
+    timeout="${CFG_TIMEOUTS[$i]:-}"
+    if [[ -n "$timeout" && ! "$timeout" =~ ^[0-9]+$ ]]; then
+      die "$EXIT_CONFIG_PARSE" "invalid numeric 'ready_timeout_sec' in section '$service'"
+    fi
+  done
+}
+
+service_state_dir() {
+  local service="$1"
+  printf '%s/.devserver/%s\n' "$PROJECT_ROOT" "$service"
+}
+
+service_log_path() {
+  local service="$1"
+  printf '%s/log\n' "$(service_state_dir "$service")"
+}
+
+service_pid_file() {
+  local service="$1"
+  printf '%s/pid\n' "$(service_state_dir "$service")"
+}
+
+service_url_file() {
+  local service="$1"
+  printf '%s/url\n' "$(service_state_dir "$service")"
+}
+
+service_port_file() {
+  local service="$1"
+  printf '%s/port\n' "$(service_state_dir "$service")"
+}
+
+service_host_file() {
+  local service="$1"
+  printf '%s/host\n' "$(service_state_dir "$service")"
+}
+
+service_started_at_file() {
+  local service="$1"
+  printf '%s/started_at\n' "$(service_state_dir "$service")"
+}
+
+service_exit_code_file() {
+  local service="$1"
+  printf '%s/exit_code\n' "$(service_state_dir "$service")"
+}
+
+service_cmd_file() {
+  local service="$1"
+  printf '%s/cmd\n' "$(service_state_dir "$service")"
+}
+
+ensure_service_state_dir() {
+  local service="$1"
+  mkdir -p "$(service_state_dir "$service")"
+}
+
+read_file_if_exists() {
+  local file="$1"
+  if [[ -f "$file" ]]; then
+    cat "$file"
+  fi
+}
+
+port_listener_pid() {
+  local port="$1"
+  lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -n 1 || true
+}
+
+port_is_free() {
+  local port="$1"
+  [[ -z "$(port_listener_pid "$port")" ]]
+}
+
+effective_port_scan_limit() {
+  local limit="${DEVSERVER_PORT_SCAN_LIMIT:-$DEFAULT_PORT_SCAN_LIMIT}"
+  if ! [[ "$limit" =~ ^[0-9]+$ ]]; then
+    limit="$DEFAULT_PORT_SCAN_LIMIT"
+  fi
+  printf '%s' "$limit"
+}
+
+effective_launch_shell() {
+  local launch_shell="${DEVSERVER_LAUNCH_SHELL:-${SHELL:-/bin/bash}}"
+  if [[ "$launch_shell" == */* ]]; then
+    if [[ ! -x "$launch_shell" ]]; then
+      launch_shell="/bin/bash"
+    fi
+  else
+    if ! command -v "$launch_shell" >/dev/null 2>&1; then
+      launch_shell="/bin/bash"
+    fi
+  fi
+  printf '%s' "$launch_shell"
+}
+
+find_free_port_from_base() {
+  local base_port="$1"
+  local scan_limit="$2"
+  local candidate end
+  end=$((base_port + scan_limit))
+  for ((candidate=base_port; candidate<=end; candidate++)); do
+    if port_is_free "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+is_pid_running() {
+  local pid="$1"
+  [[ -n "$pid" ]] && kill -0 "$pid" >/dev/null 2>&1
+}
+
+cleanup_runtime_state() {
+  local service="$1"
+  rm -f \
+    "$(service_pid_file "$service")" \
+    "$(service_url_file "$service")" \
+    "$(service_port_file "$service")" \
+    "$(service_host_file "$service")" \
+    "$(service_started_at_file "$service")"
+}
+
+acquire_service_lock() {
+  local service="$1"
+  local state_dir lock_dir
+  state_dir="$(service_state_dir "$service")"
+  lock_dir="$state_dir/.lock"
+
+  mkdir -p "$state_dir"
+
+  local deadline=$((SECONDS + LOCK_TIMEOUT_SEC))
+  while ! mkdir "$lock_dir" >/dev/null 2>&1; do
+    if (( SECONDS >= deadline )); then
+      die "$EXIT_LOCK_TIMEOUT" "timed out waiting for lock on service '$service'"
+    fi
+    sleep 0.1
+  done
+
+  HELD_LOCKS+=("$lock_dir")
+}
+
+release_service_lock() {
+  local service="$1"
+  local lock_dir
+  lock_dir="$(service_state_dir "$service")/.lock"
+
+  rmdir "$lock_dir" >/dev/null 2>&1 || true
+
+  local next=()
+  local held
+  for held in "${HELD_LOCKS[@]:-}"; do
+    if [[ "$held" != "$lock_dir" ]]; then
+      next+=("$held")
+    fi
+  done
+  HELD_LOCKS=("${next[@]:-}")
+}
+
+service_running_state() {
+  local service="$1"
+
+  local pid port listener_pid
+  pid="$(read_file_if_exists "$(service_pid_file "$service")")"
+  port="$(read_file_if_exists "$(service_port_file "$service")")"
+
+  if [[ -z "$port" || ! "$port" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+
+  listener_pid="$(port_listener_pid "$port")"
+  if [[ -z "$listener_pid" ]]; then
+    return 1
+  fi
+
+  if [[ -n "$pid" ]] && ! is_pid_running "$pid"; then
+    return 1
+  fi
+
+  printf '%s\n' "$listener_pid"
+  return 0
+}
+
+health_check_passes() {
+  local host="$1"
+  local port="$2"
+  local health_path="$3"
+
+  if [[ -z "$health_path" ]]; then
+    return 0
+  fi
+
+  if ! command -v curl >/dev/null 2>&1; then
+    return 1
+  fi
+
+  curl -fsS --max-time 1 "http://$host:$port$health_path" >/dev/null 2>&1
+}
+
+tail_log_hint() {
+  local service="$1"
+  local log_file
+  log_file="$(service_log_path "$service")"
+
+  err "last log lines ($log_file):"
+  tail -n 40 "$log_file" >&2 || true
+}
+
+start_one_service() {
+  local service="$1"
+  local host_override="${2:-}"
+  local port_override="${3:-}"
+
+  assert_service_exists "$service"
+  acquire_service_lock "$service"
+  ensure_service_state_dir "$service"
+
+  if service_running_state "$service" >/dev/null; then
+    printf '%s\n' "$(read_file_if_exists "$(service_url_file "$service")")"
+    release_service_lock "$service"
+    return 0
+  fi
+
+  cleanup_runtime_state "$service"
+
+  local host port timeout_sec health_path cmd run_dir
+  host="${host_override:-$(service_default_host "$service")}"
+  port="${port_override:-$(service_default_port "$service")}"
+  timeout_sec="$(service_default_timeout "$service")"
+  health_path="$(service_health_path "$service")"
+  cmd="$(service_cmd "$service")"
+  run_dir="$(service_workdir "$service")"
+
+  if [[ -z "$host" ]]; then
+    die "$EXIT_CONFIG_PARSE" "empty host for service '$service'"
+  fi
+  if [[ -z "$port" || ! "$port" =~ ^[0-9]+$ ]]; then
+    die "$EXIT_CONFIG_PARSE" "invalid port for service '$service'"
+  fi
+  if [[ -z "$timeout_sec" || ! "$timeout_sec" =~ ^[0-9]+$ ]]; then
+    die "$EXIT_CONFIG_PARSE" "invalid timeout for service '$service'"
+  fi
+  if [[ ! -d "$run_dir" ]]; then
+    die "$EXIT_CONFIG_PARSE" "working directory does not exist for '$service': $run_dir"
+  fi
+
+  if [[ -n "$port_override" ]]; then
+    local occupied_pid
+    occupied_pid="$(port_listener_pid "$port")"
+    if [[ -n "$occupied_pid" ]]; then
+      die "$EXIT_PORT_BUSY" "port $port is already occupied by pid=$occupied_pid for service '$service'"
+    fi
+  else
+    local base_port selected_port scan_limit
+    base_port="$port"
+    scan_limit="$(effective_port_scan_limit)"
+    selected_port="$(find_free_port_from_base "$base_port" "$scan_limit" || true)"
+    if [[ -z "$selected_port" ]]; then
+      die "$EXIT_PORT_BUSY" "no free port found for service '$service' in range $base_port-$((base_port + scan_limit))"
+    fi
+    if [[ "$selected_port" != "$base_port" ]]; then
+      err "port $base_port is busy for '$service'; using $selected_port"
+    fi
+    port="$selected_port"
+  fi
+
+  local log_file pid_file url_file host_file port_file started_at_file cmd_file exit_code_file
+  log_file="$(service_log_path "$service")"
+  pid_file="$(service_pid_file "$service")"
+  url_file="$(service_url_file "$service")"
+  host_file="$(service_host_file "$service")"
+  port_file="$(service_port_file "$service")"
+  started_at_file="$(service_started_at_file "$service")"
+  cmd_file="$(service_cmd_file "$service")"
+  exit_code_file="$(service_exit_code_file "$service")"
+
+  : > "$log_file"
+  rm -f "$exit_code_file"
+
+  local launcher_pid
+  local launch_shell
+  launch_shell="$(effective_launch_shell)"
+  launcher_pid="$(
+    cd "$run_dir"
+    DEVSERVER_HOST="$host" DEVSERVER_PORT="$port" nohup "$launch_shell" -lc "exec </dev/null; $cmd" >> "$log_file" 2>&1 &
+    echo "$!"
+  )"
+
+  local deadline
+  deadline=$((SECONDS + timeout_sec))
+
+  local ready="false"
+  while (( SECONDS < deadline )); do
+    if ! is_pid_running "$launcher_pid"; then
+      printf '1\n' > "$exit_code_file"
+      tail_log_hint "$service"
+      die "$EXIT_START_TIMEOUT" "service '$service' exited before becoming ready"
+    fi
+
+    local listener_pid
+    listener_pid="$(port_listener_pid "$port")"
+    if [[ -n "$listener_pid" ]]; then
+      if health_check_passes "$host" "$port" "$health_path"; then
+        ready="true"
+        printf '%s\n' "$listener_pid" > "$pid_file"
+        printf 'http://%s:%s\n' "$host" "$port" > "$url_file"
+        printf '%s\n' "$host" > "$host_file"
+        printf '%s\n' "$port" > "$port_file"
+        date -u +%Y-%m-%dT%H:%M:%SZ > "$started_at_file"
+        printf '%s\n' "$cmd" > "$cmd_file"
+        break
+      fi
+    fi
+
+    sleep 0.2
+  done
+
+  if [[ "$ready" != "true" ]]; then
+    printf '1\n' > "$exit_code_file"
+    tail_log_hint "$service"
+    die "$EXIT_START_TIMEOUT" "timed out waiting for service '$service' on http://$host:$port"
+  fi
+
+  printf 'http://%s:%s\n' "$host" "$port"
+  release_service_lock "$service"
+}
+
+stop_one_service() {
+  local service="$1"
+  assert_service_exists "$service"
+  acquire_service_lock "$service"
+
+  local pid port
+  pid="$(read_file_if_exists "$(service_pid_file "$service")")"
+  port="$(read_file_if_exists "$(service_port_file "$service")")"
+
+  local running="false"
+  if [[ -n "$pid" ]] && is_pid_running "$pid"; then
+    running="true"
+  elif [[ -n "$port" && "$port" =~ ^[0-9]+$ ]]; then
+    local listener_pid
+    listener_pid="$(port_listener_pid "$port")"
+    if [[ -n "$listener_pid" ]]; then
+      pid="$listener_pid"
+      running="true"
+    fi
+  fi
+
+  if [[ "$running" != "true" ]]; then
+    cleanup_runtime_state "$service"
+    release_service_lock "$service"
+    return "$EXIT_NOT_RUNNING"
+  fi
+
+  kill -TERM "$pid" >/dev/null 2>&1 || true
+
+  local deadline
+  deadline=$((SECONDS + STOP_GRACE_SEC))
+  while (( SECONDS < deadline )); do
+    if ! is_pid_running "$pid"; then
+      break
+    fi
+    sleep 0.2
+  done
+
+  if is_pid_running "$pid"; then
+    kill -KILL "$pid" >/dev/null 2>&1 || true
+  fi
+
+  cleanup_runtime_state "$service"
+  printf '0\n' > "$(service_exit_code_file "$service")"
+
+  release_service_lock "$service"
+  printf 'stopped %s\n' "$service"
+}
+
+restart_one_service() {
+  local service="$1"
+  local host_override="${2:-}"
+  local port_override="${3:-}"
+
+  local stop_code=0
+  stop_one_service "$service" >/dev/null 2>&1 || stop_code=$?
+  if [[ "$stop_code" -ne 0 && "$stop_code" -ne "$EXIT_NOT_RUNNING" ]]; then
+    return "$stop_code"
+  fi
+
+  start_one_service "$service" "$host_override" "$port_override"
+}
+
+collect_status() {
+  local service="$1"
+  ensure_service_state_dir "$service"
+
+  local log_file pid_file url_file host_file port_file started_at_file exit_code_file
+  log_file="$(service_log_path "$service")"
+  pid_file="$(service_pid_file "$service")"
+  url_file="$(service_url_file "$service")"
+  host_file="$(service_host_file "$service")"
+  port_file="$(service_port_file "$service")"
+  started_at_file="$(service_started_at_file "$service")"
+  exit_code_file="$(service_exit_code_file "$service")"
+
+  local state_pid state_url state_host state_port state_started_at
+  state_pid="$(read_file_if_exists "$pid_file")"
+  state_url="$(read_file_if_exists "$url_file")"
+  state_host="$(read_file_if_exists "$host_file")"
+  state_port="$(read_file_if_exists "$port_file")"
+  state_started_at="$(read_file_if_exists "$started_at_file")"
+
+  local pid url host port started_at status healthy
+  pid="$state_pid"
+  url="$state_url"
+  host="$state_host"
+  port="$state_port"
+  started_at="$state_started_at"
+
+  healthy="null"
+
+  local has_state="false"
+  if [[ -n "$state_pid" || -n "$state_url" || -n "$state_port" || -n "$state_started_at" ]]; then
+    has_state="true"
+  fi
+
+  local listener_pid=""
+  if [[ "$has_state" == "true" && -n "$state_port" && "$state_port" =~ ^[0-9]+$ ]]; then
+    listener_pid="$(port_listener_pid "$state_port")"
+  fi
+
+  local pid_ok="true"
+  if [[ -n "$pid" ]] && ! is_pid_running "$pid"; then
+    pid_ok="false"
+  fi
+
+  if [[ "$has_state" == "true" && -n "$listener_pid" && "$pid_ok" == "true" ]]; then
+    status="running"
+    pid="$listener_pid"
+    printf '%s\n' "$listener_pid" > "$pid_file"
+
+    if [[ -z "$host" ]]; then
+      host="$(service_default_host "$service")"
+      printf '%s\n' "$host" > "$host_file"
+    fi
+    if [[ -z "$url" && -n "$host" && -n "$state_port" ]]; then
+      url="http://$host:$state_port"
+      printf '%s\n' "$url" > "$url_file"
+    fi
+
+    local health_path
+    health_path="$(service_health_path "$service")"
+    if [[ -n "$health_path" ]]; then
+      if health_check_passes "$host" "$port" "$health_path"; then
+        healthy="true"
+      else
+        healthy="false"
+      fi
+    fi
+  else
+    if [[ "$has_state" == "true" ]]; then
+      cleanup_runtime_state "$service"
+    fi
+    pid=""
+    started_at=""
+
+    local exit_code
+    exit_code="$(read_file_if_exists "$exit_code_file")"
+    if [[ -n "$exit_code" && "$exit_code" != "0" ]]; then
+      status="failed"
+    else
+      status="stopped"
+    fi
+  fi
+
+  ST_SERVICE="$service"
+  ST_STATUS="$status"
+  ST_PID="$pid"
+  ST_HOST="$host"
+  ST_PORT="$port"
+  ST_URL="$url"
+  ST_STARTED_AT="$started_at"
+  ST_LOG_PATH="$log_file"
+  ST_HEALTHY="$healthy"
+}
+
+print_status_text() {
+  local service="$1"
+  collect_status "$service"
+
+  if [[ "$ST_STATUS" == "running" ]]; then
+    printf '%s status=%s pid=%s url=%s log=%s\n' "$ST_SERVICE" "$ST_STATUS" "$ST_PID" "$ST_URL" "$ST_LOG_PATH"
+  else
+    printf '%s status=%s log=%s\n' "$ST_SERVICE" "$ST_STATUS" "$ST_LOG_PATH"
+  fi
+}
+
+print_status_json_object() {
+  local service="$1"
+  collect_status "$service"
+
+  printf '{'
+  printf '"service":%s,' "$(json_string "$ST_SERVICE")"
+  printf '"root":%s,' "$(json_string "$PROJECT_ROOT")"
+  printf '"status":%s,' "$(json_string "$ST_STATUS")"
+  printf '"pid":%s,' "$(json_string_or_null "$ST_PID")"
+  printf '"host":%s,' "$(json_string_or_null "$ST_HOST")"
+  printf '"port":%s,' "$(json_string_or_null "$ST_PORT")"
+  printf '"url":%s,' "$(json_string_or_null "$ST_URL")"
+  printf '"started_at":%s,' "$(json_string_or_null "$ST_STARTED_AT")"
+  printf '"log_path":%s,' "$(json_string "$ST_LOG_PATH")"
+  if [[ "$ST_HEALTHY" == "true" || "$ST_HEALTHY" == "false" ]]; then
+    printf '"healthy":%s' "$ST_HEALTHY"
+  else
+    printf '"healthy":null'
+  fi
+  printf '}'
+}
+
+list_services() {
+  local as_json="$1"
+
+  if [[ "$as_json" == "true" ]]; then
+    printf '['
+    local first="true"
+    local service
+    for service in "${SERVICES[@]}"; do
+      if [[ "$first" == "true" ]]; then
+        first="false"
+      else
+        printf ','
+      fi
+      printf '%s' "$(json_string "$service")"
+    done
+    printf ']\n'
+  else
+    local service
+    for service in "${SERVICES[@]}"; do
+      printf '%s\n' "$service"
+    done
+  fi
+}
+
+status_services() {
+  local target="${1:-}"
+  local all_flag="$2"
+  local as_json="$3"
+
+  local selected=()
+  if [[ "$all_flag" == "true" ]]; then
+    selected=("${SERVICES[@]}")
+  elif [[ -n "$target" ]]; then
+    assert_service_exists "$target"
+    selected=("$target")
+  else
+    selected=("${SERVICES[@]}")
+  fi
+
+  local service
+  if [[ "$as_json" == "true" ]]; then
+    printf '['
+    local first="true"
+    for service in "${selected[@]}"; do
+      if [[ "$first" == "true" ]]; then
+        first="false"
+      else
+        printf ','
+      fi
+      print_status_json_object "$service"
+    done
+    printf ']\n'
+  else
+    for service in "${selected[@]}"; do
+      print_status_text "$service"
+    done
+  fi
+}
+
+start_services() {
+  local target="${1:-}"
+  local all_flag="$2"
+  local host_override="${3:-}"
+  local port_override="${4:-}"
+
+  local selected=()
+  if [[ "$all_flag" == "true" ]]; then
+    selected=("${SERVICES[@]}")
+    if [[ -n "$port_override" ]]; then
+      die "$EXIT_USAGE" "--port cannot be used with --all"
+    fi
+  else
+    if [[ -z "$target" ]]; then
+      die "$EXIT_USAGE" "start requires <service> or --all"
+    fi
+    assert_service_exists "$target"
+    selected=("$target")
+  fi
+
+  local service
+  for service in "${selected[@]}"; do
+    start_one_service "$service" "$host_override" "$port_override"
+  done
+}
+
+stop_services() {
+  local target="${1:-}"
+  local all_flag="$2"
+
+  local selected=()
+  if [[ "$all_flag" == "true" ]]; then
+    selected=("${SERVICES[@]}")
+  else
+    if [[ -z "$target" ]]; then
+      die "$EXIT_USAGE" "stop requires <service> or --all"
+    fi
+    assert_service_exists "$target"
+    selected=("$target")
+  fi
+
+  local service
+  for service in "${selected[@]}"; do
+    local stop_code=0
+    stop_one_service "$service" || stop_code=$?
+    if [[ "$stop_code" -eq "$EXIT_NOT_RUNNING" ]]; then
+      die "$EXIT_NOT_RUNNING" "service '$service' is not running"
+    elif [[ "$stop_code" -ne 0 ]]; then
+      return "$stop_code"
+    fi
+  done
+}
+
+restart_services() {
+  local target="${1:-}"
+  local all_flag="$2"
+  local host_override="${3:-}"
+  local port_override="${4:-}"
+
+  local selected=()
+  if [[ "$all_flag" == "true" ]]; then
+    selected=("${SERVICES[@]}")
+    if [[ -n "$port_override" ]]; then
+      die "$EXIT_USAGE" "--port cannot be used with --all"
+    fi
+  else
+    if [[ -z "$target" ]]; then
+      die "$EXIT_USAGE" "restart requires <service> or --all"
+    fi
+    assert_service_exists "$target"
+    selected=("$target")
+  fi
+
+  local service
+  for service in "${selected[@]}"; do
+    restart_one_service "$service" "$host_override" "$port_override"
+  done
+}
+
+print_url() {
+  local service="$1"
+  local as_json="$2"
+
+  assert_service_exists "$service"
+  collect_status "$service"
+
+  if [[ "$ST_STATUS" != "running" ]]; then
+    die "$EXIT_NOT_RUNNING" "service '$service' is not running"
+  fi
+
+  if [[ "$as_json" == "true" ]]; then
+    printf '{"service":%s,"url":%s}\n' "$(json_string "$service")" "$(json_string "$ST_URL")"
+  else
+    printf '%s\n' "$ST_URL"
+  fi
+}
+
+print_logs() {
+  local service="$1"
+  local follow="$2"
+
+  assert_service_exists "$service"
+
+  ensure_service_state_dir "$service"
+  local log_file
+  log_file="$(service_log_path "$service")"
+  touch "$log_file"
+
+  if [[ "$follow" == "true" ]]; then
+    tail -n 200 -f "$log_file"
+  else
+    cat "$log_file"
+  fi
+}
+
+parse_common_target_args() {
+  local require_target="$1"
+  shift
+
+  TARGET_SERVICE=""
+  TARGET_ALL="false"
+  OVERRIDE_HOST=""
+  OVERRIDE_PORT=""
+  OUTPUT_JSON="false"
+  FOLLOW_LOGS="false"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --all)
+        TARGET_ALL="true"
+        ;;
+      --json)
+        OUTPUT_JSON="true"
+        ;;
+      --follow)
+        FOLLOW_LOGS="true"
+        ;;
+      --host)
+        shift
+        [[ $# -gt 0 ]] || die "$EXIT_USAGE" "--host requires value"
+        OVERRIDE_HOST="$1"
+        ;;
+      --port)
+        shift
+        [[ $# -gt 0 ]] || die "$EXIT_USAGE" "--port requires value"
+        OVERRIDE_PORT="$1"
+        if ! [[ "$OVERRIDE_PORT" =~ ^[0-9]+$ ]]; then
+          die "$EXIT_USAGE" "--port must be numeric"
+        fi
+        ;;
+      -h|--help)
+        print_usage
+        exit 0
+        ;;
+      *)
+        if [[ -z "$TARGET_SERVICE" ]]; then
+          TARGET_SERVICE="$1"
+        else
+          die "$EXIT_USAGE" "unexpected argument: $1"
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  if [[ "$TARGET_ALL" == "true" && -n "$TARGET_SERVICE" ]]; then
+    die "$EXIT_USAGE" "cannot combine service name with --all"
+  fi
+
+  if [[ "$require_target" == "true" && "$TARGET_ALL" != "true" && -z "$TARGET_SERVICE" ]]; then
+    die "$EXIT_USAGE" "service name is required"
+  fi
+}
+
+main() {
+  if [[ $# -lt 1 ]]; then
+    print_usage
+    exit "$EXIT_USAGE"
+  fi
+
+  local command="$1"
+  shift
+
+  if [[ "$command" == "-h" || "$command" == "--help" ]]; then
+    print_usage
+    exit 0
+  fi
+
+  if [[ "$command" == "init" ]]; then
+    init_template "$@"
+    exit 0
+  fi
+
+  set_project_context
+  load_config
+
+  case "$command" in
+    list)
+      parse_common_target_args false "$@"
+      if [[ -n "$TARGET_SERVICE" || "$TARGET_ALL" == "true" || -n "$OVERRIDE_HOST" || -n "$OVERRIDE_PORT" || "$FOLLOW_LOGS" == "true" ]]; then
+        die "$EXIT_USAGE" "list only supports --json"
+      fi
+      list_services "$OUTPUT_JSON"
+      ;;
+
+    start)
+      parse_common_target_args false "$@"
+      start_services "$TARGET_SERVICE" "$TARGET_ALL" "$OVERRIDE_HOST" "$OVERRIDE_PORT"
+      ;;
+
+    stop)
+      parse_common_target_args false "$@"
+      if [[ -n "$OVERRIDE_HOST" || -n "$OVERRIDE_PORT" || "$OUTPUT_JSON" == "true" || "$FOLLOW_LOGS" == "true" ]]; then
+        die "$EXIT_USAGE" "stop only supports <service> or --all"
+      fi
+      stop_services "$TARGET_SERVICE" "$TARGET_ALL"
+      ;;
+
+    restart)
+      parse_common_target_args false "$@"
+      restart_services "$TARGET_SERVICE" "$TARGET_ALL" "$OVERRIDE_HOST" "$OVERRIDE_PORT"
+      ;;
+
+    status)
+      parse_common_target_args false "$@"
+      if [[ -n "$OVERRIDE_HOST" || -n "$OVERRIDE_PORT" || "$FOLLOW_LOGS" == "true" ]]; then
+        die "$EXIT_USAGE" "status supports only [<service>] [--all] [--json]"
+      fi
+      status_services "$TARGET_SERVICE" "$TARGET_ALL" "$OUTPUT_JSON"
+      ;;
+
+    url)
+      parse_common_target_args true "$@"
+      if [[ "$TARGET_ALL" == "true" || -n "$OVERRIDE_HOST" || -n "$OVERRIDE_PORT" || "$FOLLOW_LOGS" == "true" ]]; then
+        die "$EXIT_USAGE" "url supports only <service> [--json]"
+      fi
+      print_url "$TARGET_SERVICE" "$OUTPUT_JSON"
+      ;;
+
+    logs)
+      parse_common_target_args true "$@"
+      if [[ "$TARGET_ALL" == "true" || -n "$OVERRIDE_HOST" || -n "$OVERRIDE_PORT" || "$OUTPUT_JSON" == "true" ]]; then
+        die "$EXIT_USAGE" "logs supports only <service> [--follow]"
+      fi
+      print_logs "$TARGET_SERVICE" "$FOLLOW_LOGS"
+      ;;
+
+    *)
+      die "$EXIT_USAGE" "unknown command '$command'"
+      ;;
+  esac
+}
+
+main "$@"

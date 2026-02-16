@@ -1,0 +1,4 @@
+interface:
+  display_name: "Devserver Manager"
+  short_description: "Manage multi-service dev servers by worktree."
+  default_prompt: "Use $devserver-manager to start, inspect, and stop services from .devserverrc in the current worktree."
