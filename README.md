@@ -100,7 +100,7 @@ devserver stop --all
 
 When `devserver` is used by an agent in a sandboxed Codex environment:
 - `start`, `stop`, and `restart` usually require escalation/approval.
-- `list`, `status`, `url`, and `logs` usually work without escalation.
+- `list`, `status`, `url`, and `logs` are read-only and should work without escalation.
 - The agent should request escalation immediately before running `start|stop|restart` instead of attempting them unprivileged first.
 
 ## Runtime State
@@ -120,6 +120,9 @@ Files:
 - `cmd`
 - `log`
 - `exit_code`
+
+Read-only commands (`list`, `status`, `url`, `logs`) do not rewrite or delete runtime state files.
+Runtime cleanup happens only in mutating flows (`start`, `stop`, `restart`).
 
 Recommended `.gitignore` entry:
 

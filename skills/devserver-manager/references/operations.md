@@ -55,4 +55,4 @@ Port behavior:
 - `devserver start`, `devserver stop`, and `devserver restart` are often blocked by sandbox policy.
 - If one is denied, request escalation immediately and rerun.
 - Do not repeatedly retry denied mutating commands without escalation.
-- `list`, `status`, `url`, and `logs` are normally non-privileged.
+- `list`, `status`, `url`, and `logs` are read-only and normally non-privileged.

@@ -658,7 +658,7 @@ service_running_state() {
     return 1
   fi
 
-  if [[ -n "$pid" ]] && ! is_pid_running "$pid"; then
+  if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ && "$pid" != "$listener_pid" ]]; then
     return 1
   fi
 
@@ -875,7 +875,6 @@ restart_one_service() {
 
 collect_status() {
   local service="$1"
-  ensure_service_state_dir "$service"
 
   local log_file pid_file url_file host_file port_file started_at_file exit_code_file
   log_file="$(service_log_path "$service")"
@@ -913,22 +912,19 @@ collect_status() {
   fi
 
   local pid_ok="true"
-  if [[ -n "$pid" ]] && ! is_pid_running "$pid"; then
+  if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ && -n "$listener_pid" && "$pid" != "$listener_pid" ]]; then
     pid_ok="false"
   fi
 
   if [[ "$has_state" == "true" && -n "$listener_pid" && "$pid_ok" == "true" ]]; then
     status="running"
     pid="$listener_pid"
-    printf '%s\n' "$listener_pid" > "$pid_file"
 
     if [[ -z "$host" ]]; then
       host="$(service_default_host "$service")"
-      printf '%s\n' "$host" > "$host_file"
     fi
     if [[ -z "$url" && -n "$host" && -n "$state_port" ]]; then
       url="http://$host:$state_port"
-      printf '%s\n' "$url" > "$url_file"
     fi
 
     local health_path
@@ -941,9 +937,6 @@ collect_status() {
       fi
     fi
   else
-    if [[ "$has_state" == "true" ]]; then
-      cleanup_runtime_state "$service"
-    fi
     pid=""
     started_at=""
 
@@ -1162,10 +1155,11 @@ print_logs() {
 
   assert_service_exists "$service"
 
-  ensure_service_state_dir "$service"
   local log_file
   log_file="$(service_log_path "$service")"
-  touch "$log_file"
+  if [[ ! -f "$log_file" ]]; then
+    die "$EXIT_NOT_RUNNING" "log file for service '$service' does not exist: $log_file"
+  fi
 
   if [[ "$follow" == "true" ]]; then
     tail -n 200 -f "$log_file"
