@@ -1,4 +1,9 @@
-interface:
-  display_name: "Devserver Manager"
-  short_description: "Manage multi-service dev servers by worktree."
-  default_prompt: "Use $devserver-manager to start, inspect, and stop services from .devserverrc in the current worktree."
+name: devserver-manager
+description: Operate the devserver CLI with a local-first workflow and explicit global discovery.
+tools:
+  - shell
+instructions:
+  - Default to the current workspace and use global discovery only when necessary.
+  - Read runtime URLs from `devserver url --json` or `devserver status --json`.
+  - Never stop or restart services outside the current workspace unless the user explicitly provides the workspace path.
+  - Do not kill processes based on ports or assumptions.

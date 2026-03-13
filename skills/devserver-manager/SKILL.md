@@ -1,60 +1,51 @@
 ---
 name: devserver-manager
-description: Manage local multi-service development servers in the current worktree using a required `.devserverrc` config and `devserver` CLI. Use when you need to start, stop, restart, inspect status, fetch URL, stream logs, or prepare stable local URLs for UI checks and agent workflows.
+description: Operate the global Python `devserver` CLI with a strict local-first workflow. Use when Codex needs to start, inspect, stop, or read URLs/logs for dev services configured in `devserver.toml`.
 ---
 
 # Devserver Manager
 
-Use this skill to operate local dev services in one worktree through `devserver`.
+Use the CLI as the source of truth for runtime state. The tool is global in runtime storage but local-first in behavior.
+
+## Quick Start
+
+Run these commands from the target workspace unless the user explicitly gives another path:
+
+- `devserver list --json`
+- `devserver status --json`
+- `devserver start <service> --json`
+- `devserver url <service> --json`
+- `devserver logs <service>`
+
+Global discovery exists, but use it only when the current task actually needs it:
+
+- `devserver ps --json`
+
+Install or refresh the bundled skill into Codex:
+
+- `devserver install skill ~/.codex --codex --json`
 
 ## Workflow
 
-1. Confirm `devserver` is available.
-- Run `command -v devserver`.
-- If missing, instruct to install from this repository's `bin/devserver`.
+1. Default to the current workspace.
+If the user does not ask for cross-workspace control, stay in the current workspace and do not use `--workspace`.
 
-2. Confirm config exists.
-- Run `devserver list` from project directory.
-- If `.devserverrc` is not found for web service setup, run `devserver init web`.
-- If non-web services are needed, add sections manually to `.devserverrc`.
+2. Inspect before mutating.
+Use `devserver status --json` or `devserver list --json` before `start`, `stop`, or `restart`.
 
-3. Inspect current state before changes.
-- Run `devserver status --all --json`.
-- Use this as source of truth for agent decisions.
-- NEVER use the `port` value from `.devserverrc` as runtime port.
+3. Read runtime URLs from the CLI.
+Never derive the runtime port from `devserver.toml`. Use `devserver url --json` or `devserver status --json`.
 
-4. Handle sandbox permissions before mutating commands.
-- In Codex sandbox, `start`, `stop`, and `restart` are frequently blocked by sandbox policy.
-- If policy blocks a command, request escalation immediately and rerun.
-- Do not loop unprivileged retries after a sandbox denial.
+4. Use global discovery only when needed.
+Use `devserver ps --json` only when the task requires awareness of other workspaces or there is no local config context.
 
-5. Start only required services.
-- Use `devserver start <service>` for targeted work.
-- Use `devserver start --all` only when required.
+5. Treat destructive actions as local by default.
+Never stop or restart services outside the current workspace unless the user explicitly provides the target workspace path.
 
-6. Get canonical URL for checks.
-- Run `devserver url <service>` after start.
-- Use returned URL for UI tests and browser automation.
+## Guardrails
 
-7. Use logs to diagnose readiness issues.
-- Run `devserver logs <service>`.
-- Use `--follow` only for active debugging sessions.
-
-8. Stop services only when asked.
-- Do not stop by default after checks.
-- Use `devserver stop <service>` or `devserver stop --all` on explicit request.
-
-## Operating Rules
-
-- Treat `.devserverrc` as required and explicit; do not infer start commands.
-- Treat `.devserver/<service>/` files as runtime state, not source-of-truth config.
-- Prefer `status --json` for automation and machine-readable decisions.
-- ALWAYS read runtime URL/port from `devserver url` or `devserver status --json`.
-- NEVER read runtime port from `.devserverrc` (`port` is only a base port for allocation).
-- Handle non-zero exit codes according to the CLI contract.
-- In Codex sandbox, if mutating commands are denied, escalate immediately and retry once.
-
-## References
-
-- Config schema and key semantics: `references/devserverrc.md`
-- Command patterns and failure handling: `references/operations.md`
+- Do not infer service commands outside `devserver.toml`.
+- Do not stop or restart by service name globally.
+- Do not kill processes based on ports or guesses.
+- Prefer `--json` for agent-to-agent workflows and human-readable output for user verification.
+- Keep the skill aligned with the actual CLI commands and JSON payloads.
